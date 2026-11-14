@@ -14,6 +14,7 @@
 - PostgreSQL и миграции схемы;
 - контроль превышения бюджета;
 - Redis-кэш отчётов (TTL 30 секунд) и списка бюджетов (TTL 20 секунд);
+- отдельный процесс Ledger с gRPC API и Gateway-клиентом;
 - импорт и экспорт транзакций в CSV;
 - конкурентный расчёт отчёта по категориям;
 - единые JSON-ошибки и таймауты запросов;
@@ -23,8 +24,8 @@
 ## Структура
 
 ```text
-gateway/                    HTTP API, JWT middleware и DTO
-ledger/                     бизнес-логика и доступ к данным
+gateway/                    HTTP API, JWT middleware и gRPC-клиент
+ledger/                     gRPC-сервер, бизнес-логика и доступ к данным
   internal/domain/          сущности и контракты
   internal/service/         бюджеты, транзакции, отчёты и кэш
   internal/repository/      PostgreSQL и Redis
@@ -34,7 +35,7 @@ google-apps-script.js       интеграция с Google Таблицами
 docker-compose.yml          локальное окружение
 ```
 
-Направление зависимостей: `Gateway → Service → Domain`. PostgreSQL и Redis
+Направление зависимостей: `HTTP Gateway → gRPC Ledger → Service → Domain`. PostgreSQL и Redis
 подключаются в слое приложения, поэтому бизнес-логика не зависит от деталей
 хранения.
 

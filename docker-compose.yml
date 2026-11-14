@@ -26,7 +26,7 @@ services:
       timeout: 3s
       retries: 10
 
-  gateway:
+  ledger:
     build:
       context: .
       dockerfile: Dockerfile
@@ -39,8 +39,22 @@ services:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/cashapp?sslmode=disable
       REDIS_ADDR: redis:6379
       REDIS_DB: 0
+      LEDGER_LISTEN_ADDR: :9090
+    command: ["/app/ledger"]
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      ledger:
+        condition: service_started
+    environment:
+      LEDGER_GRPC_ADDR: ledger:9090
       JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
       REQUEST_TIMEOUT: 5s
+    command: ["/app/gateway"]
     ports:
       - "8080:8080"
     restart: unless-stopped

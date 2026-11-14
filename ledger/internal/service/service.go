@@ -44,7 +44,26 @@ func (s *service) SetBudget(ctx context.Context, budget domain.Budget) (domain.B
 }
 
 func (s *service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return s.budgets.List(ctx)
+	const key = "budgets:all"
+	if s.cache != nil {
+		if data, err := s.cache.Get(ctx, key); err == nil {
+			var cached []domain.Budget
+			if json.Unmarshal(data, &cached) == nil {
+				return cached, nil
+			}
+		}
+	}
+
+	budgets, err := s.budgets.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.cache != nil {
+		if data, err := json.Marshal(budgets); err == nil {
+			_ = s.cache.Set(ctx, key, data, 20*time.Second)
+		}
+	}
+	return budgets, nil
 }
 
 func (s *service) AddTransaction(ctx context.Context, transaction domain.Transaction) (domain.Transaction, error) {

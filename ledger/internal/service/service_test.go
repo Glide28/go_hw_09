@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -9,7 +10,10 @@ import (
 	"github.com/Glide28/go_hw_09/ledger/internal/domain"
 )
 
-type budgetRepository struct{ budget *domain.Budget }
+type budgetRepository struct {
+	budget    *domain.Budget
+	listCalls int
+}
 
 func (r *budgetRepository) Upsert(_ context.Context, budget domain.Budget) (domain.Budget, error) {
 	r.budget = &budget
@@ -22,10 +26,38 @@ func (r *budgetRepository) GetByCategory(_ context.Context, category string) (do
 	return *r.budget, true, nil
 }
 func (r *budgetRepository) List(context.Context) ([]domain.Budget, error) {
+	r.listCalls++
 	if r.budget == nil {
 		return nil, nil
 	}
 	return []domain.Budget{*r.budget}, nil
+}
+
+type memoryCache struct {
+	values  map[string][]byte
+	deleted []string
+}
+
+func (c *memoryCache) Get(_ context.Context, key string) ([]byte, error) {
+	value, ok := c.values[key]
+	if !ok {
+		return nil, errors.New("cache miss")
+	}
+	return value, nil
+}
+
+func (c *memoryCache) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+	if c.values == nil {
+		c.values = make(map[string][]byte)
+	}
+	c.values[key] = value
+	return nil
+}
+
+func (c *memoryCache) Delete(_ context.Context, key string) error {
+	delete(c.values, key)
+	c.deleted = append(c.deleted, key)
+	return nil
 }
 
 type expenseRepository struct {
@@ -91,6 +123,43 @@ func TestSetBudgetTrimsCategory(t *testing.T) {
 	created, err := application.SetBudget(context.Background(), domain.Budget{Category: "  еда ", Limit: 5000})
 	if err != nil || created.Category != "еда" {
 		t.Fatalf("SetBudget() = %+v, %v", created, err)
+	}
+}
+
+func TestListBudgetsUsesRedisCache(t *testing.T) {
+	repository := &budgetRepository{budget: &domain.Budget{Category: "еда", Limit: 5000}}
+	cache := &memoryCache{values: make(map[string][]byte)}
+	application := New(repository, &expenseRepository{}, cache)
+
+	first, err := application.ListBudgets(context.Background())
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first ListBudgets() = %+v, %v", first, err)
+	}
+	if repository.listCalls != 1 {
+		t.Fatalf("repository calls after cache miss = %d, want 1", repository.listCalls)
+	}
+
+	repository.budget = &domain.Budget{Category: "транспорт", Limit: 7000}
+	second, err := application.ListBudgets(context.Background())
+	if err != nil || len(second) != 1 || second[0].Category != "еда" {
+		t.Fatalf("cached ListBudgets() = %+v, %v", second, err)
+	}
+	if repository.listCalls != 1 {
+		t.Fatalf("repository calls after cache hit = %d, want 1", repository.listCalls)
+	}
+}
+
+func TestSetBudgetInvalidatesCachedList(t *testing.T) {
+	cached, _ := json.Marshal([]domain.Budget{{Category: "еда", Limit: 5000}})
+	cache := &memoryCache{values: map[string][]byte{"budgets:all": cached}}
+	application := New(&budgetRepository{}, &expenseRepository{}, cache)
+
+	_, err := application.SetBudget(context.Background(), domain.Budget{Category: "еда", Limit: 6000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.deleted) != 1 || cache.deleted[0] != "budgets:all" {
+		t.Fatalf("deleted keys = %v", cache.deleted)
 	}
 }
 

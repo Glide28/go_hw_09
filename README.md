@@ -1,124 +1,160 @@
-# Домашнее задание №9 по Go
+# CashCraft — система аналитики личных трат
 
 **Группа:** BHEMBD-25  
 **Студент:** Арсений Паниклов
 
-Тема: «Основы многопоточности в Go».
+Итоговый проект по Go и часть итогового задания по нереляционным базам данных.
+Сервис позволяет вести расходы и бюджеты, строить отчёты, импортировать и
+экспортировать CSV и работать с API из Google Таблиц.
 
-Проект CashCraft из ДЗ №8 дополнен конкурентным расчётом отчёта по категориям,
-распространением `context.Context` во все SQL-операции, heartbeat на
-`time.Ticker` и общим таймаутом HTTP-запросов в Gateway.
+## Возможности
+
+- регистрация и вход с выдачей JWT;
+- защищённый HTTP API для транзакций, бюджетов и отчётов;
+- PostgreSQL и миграции схемы;
+- контроль превышения бюджета;
+- Redis-кэш отчётов (TTL 30 секунд) и списка бюджетов (TTL 20 секунд);
+- импорт и экспорт транзакций в CSV;
+- конкурентный расчёт отчёта по категориям;
+- единые JSON-ошибки и таймауты запросов;
+- Docker Compose для PostgreSQL, Redis и Gateway;
+- OpenAPI-описание и пример Google Apps Script.
 
 ## Структура
 
 ```text
-homework-09/
-├── gateway/
-│   ├── cmd/gateway/          # запуск HTTP-сервера
-│   └── internal/api/         # DTO, маршруты, middleware и обработчики
-└── ledger/
-    ├── ledger.go             # публичный фасад и фабрика OpenService
-    ├── internal/domain/      # сущности, валидация и контракты репозиториев
-    ├── internal/repository/
-    │   ├── pg/               # PostgreSQL-репозитории
-    │   └── redis/            # Redis-кэш
-    ├── internal/service/     # конкурентный расчёт отчёта
-    ├── internal/app/         # конфигурация и сборка зависимостей
-    └── migrations/           # миграции Goose
+gateway/                    HTTP API, JWT middleware и DTO
+ledger/                     бизнес-логика и доступ к данным
+  internal/domain/          сущности и контракты
+  internal/service/         бюджеты, транзакции, отчёты и кэш
+  internal/repository/      PostgreSQL и Redis
+  migrations/               схема БД
+openapi.yaml                спецификация API
+google-apps-script.js       интеграция с Google Таблицами
+docker-compose.yml          локальное окружение
 ```
 
-Направление зависимостей: `Gateway → Service → Domain`. Реализации PostgreSQL
-и Redis подключаются только в слое `app`, поэтому сервис не зависит от деталей
-хранения данных.
+Направление зависимостей: `Gateway → Service → Domain`. PostgreSQL и Redis
+подключаются в слое приложения, поэтому бизнес-логика не зависит от деталей
+хранения.
 
-## Инициализация
+## Быстрый запуск
 
-В `main` Gateway вызывается одна фабрика:
-
-```go
-application, closeFn, err := ledger.OpenService(ctx)
-defer closeFn()
-handler := api.NewHandler(application)
-```
-
-Фабрика читает настройки из окружения, создаёт подключения к PostgreSQL и
-Redis, проверяет их через `Ping`, собирает репозитории и сервис и возвращает
-функцию освобождения ресурсов. Gateway не импортирует `database/sql`, `pgx`
-или пакеты репозиториев.
-
-## Запуск
+1. Создайте локальный файл окружения:
 
 ```powershell
-docker compose up -d
-$env:DATABASE_URL = 'postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable'
-$env:REDIS_ADDR = 'localhost:6379'
-goose -dir ./ledger/migrations postgres $env:DATABASE_URL up
-go run ./gateway/cmd/gateway
+Copy-Item .env.example .env
 ```
 
-Сервис будет доступен по адресу `http://localhost:8080`.
+2. Замените `JWT_SECRET` в `.env` на длинную случайную строку.
 
-## HTTP API
-
-- `POST /api/budgets` — создать или обновить бюджет;
-- `GET /api/budgets` — получить бюджеты;
-- `POST /api/transactions` — добавить расход с проверкой лимита;
-- `GET /api/transactions` — получить расходы;
-- `GET /api/reports/summary?from=YYYY-MM-DD&to=YYYY-MM-DD` — получить сводку.
-
-## Конкурентный расчёт
-
-Ledger получает список категорий из PostgreSQL и запускает для каждой категории
-отдельную горутину. Завершение координируется через `sync.WaitGroup`, а
-результаты собираются через буферизованный канал без конкурентной записи в
-общую `map`. Все запросы выполняются через `QueryContext`/`ExecContext`.
-
-Во время расчёта отдельная горутина выводит heartbeat каждые 400 мс. При
-завершении расчёта или срабатывании `ctx.Done()` тикер останавливается, а
-фоновая горутина завершается.
-
-### Пример запроса и ответа
-
-```http
-GET /api/reports/summary?from=2026-11-01&to=2026-11-30
-```
-
-```json
-[
-  {"category": "еда", "total": 1234.56},
-  {"category": "транспорт", "total": 789.00}
-]
-```
-
-Некорректная дата или интервал возвращают `400 Bad Request`.
-
-## Таймауты запросов
-
-По умолчанию middleware ограничивает каждый API-запрос двумя секундами.
-Значение меняется переменной окружения `REQUEST_TIMEOUT` в формате
-`time.Duration`:
+3. Запустите проект:
 
 ```powershell
-$env:REQUEST_TIMEOUT = '50ms'
-go run ./gateway/cmd/gateway
+docker compose up --build -d
+docker compose logs -f gateway
 ```
 
-При превышении таймаута Gateway отменяет контекст, Ledger прекращает SQL-запросы
-и горутины, а клиент получает `504 Gateway Timeout`:
+4. Проверьте доступность:
 
-```json
-{"error":"request timed out"}
+```powershell
+curl.exe http://localhost:8080/ping
 ```
 
-Для обычной работы следует вернуть `2s` или удалить переменную окружения.
+При первом запуске PostgreSQL выполняет миграцию из
+`ledger/migrations/00001_create_ledger_tables.up.sql`.
 
-## Проверка
+## Регистрация и авторизация
+
+```powershell
+curl.exe -X POST http://localhost:8080/api/auth/register `
+  -H "Content-Type: application/json" `
+  -d '{"email":"student@example.com","password":"strong-password"}'
+
+curl.exe -X POST http://localhost:8080/api/auth/login `
+  -H "Content-Type: application/json" `
+  -d '{"email":"student@example.com","password":"strong-password"}'
+```
+
+Скопируйте поле `token` из ответа:
+
+```powershell
+$token = '<JWT_TOKEN>'
+```
+
+## Основные запросы
+
+Создание бюджета:
+
+```powershell
+curl.exe -X POST http://localhost:8080/api/budgets `
+  -H "Authorization: Bearer $token" `
+  -H "Content-Type: application/json" `
+  -d '{"category":"еда","limit":15000}'
+```
+
+Добавление расхода:
+
+```powershell
+curl.exe -X POST http://localhost:8080/api/transactions `
+  -H "Authorization: Bearer $token" `
+  -H "Content-Type: application/json" `
+  -d '{"amount":1250.50,"category":"еда","description":"продукты","date":"2026-11-14"}'
+```
+
+Отчёт:
+
+```powershell
+curl.exe "http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-30" `
+  -H "Authorization: Bearer $token"
+```
+
+Повторный запрос в течение 30 секунд возвращается из Redis. Ключ имеет вид
+`report:summary:YYYY-MM-DD:YYYY-MM-DD`. Список бюджетов хранится под ключом
+`budgets:all` и удаляется после изменения бюджета.
+
+## CSV
+
+Экспорт:
+
+```powershell
+curl.exe http://localhost:8080/api/transactions/export.csv `
+  -H "Authorization: Bearer $token" -o transactions.csv
+```
+
+Импорт принимает `text/csv` со столбцами `amount,category,description,date`:
+
+```powershell
+curl.exe -X POST http://localhost:8080/api/transactions/import.csv `
+  -H "Authorization: Bearer $token" `
+  -H "Content-Type: text/csv" `
+  --data-binary '@transactions.csv'
+```
+
+## Google Таблицы
+
+1. Создайте листы `Transactions` и `Report`.
+2. В `Transactions` используйте столбцы: сумма, категория, описание, дата.
+3. В `Report!B1` и `Report!B2` укажите начало и конец периода.
+4. Откройте **Расширения → Apps Script** и вставьте содержимое
+   `google-apps-script.js`.
+5. Укажите публичный адрес Gateway в `API_BASE`.
+6. Один раз выполните `login(email, password)`, затем используйте
+   `addTransactionFromActiveRow()` и `loadMonthlyReport()`.
+
+## Документация и проверка
+
+OpenAPI: [openapi.yaml](openapi.yaml).
 
 ```powershell
 go test ./ledger/... ./gateway/...
 go test -race ./ledger/... ./gateway/...
 go vet ./ledger/... ./gateway/...
+go test -coverprofile=cover.out ./ledger/... ./gateway/...
 ```
 
-Тесты проверяют конкурентный расчёт по категориям, отмену через контекст,
-валидацию и ответ `504 Gateway Timeout`.
+Остановка:
+
+```powershell
+docker compose down
+```

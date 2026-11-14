@@ -12,7 +12,10 @@ import (
 	"github.com/Glide28/go_hw_09/ledger"
 )
 
-type Server struct{ ledger ledger.Service }
+type Server struct {
+	ledger ledger.Service
+	auth   *authService
+}
 
 func NewHandler(service ledger.Service) http.Handler {
 	timeout := 2 * time.Second
@@ -25,13 +28,23 @@ func NewHandler(service ledger.Service) http.Handler {
 }
 
 func NewHandlerWithTimeout(service ledger.Service, timeout time.Duration) http.Handler {
-	s := &Server{ledger: service}
+	s := &Server{ledger: service, auth: newAuthService(os.Getenv("JWT_SECRET"))}
+	protected := http.NewServeMux()
+	protected.HandleFunc("POST /api/transactions", s.createTransaction)
+	protected.HandleFunc("GET /api/transactions", s.listTransactions)
+	protected.HandleFunc("GET /api/transactions/export.csv", s.exportTransactionsCSV)
+	protected.HandleFunc("POST /api/transactions/import.csv", s.importTransactionsCSV)
+	protected.HandleFunc("POST /api/budgets", s.createBudget)
+	protected.HandleFunc("GET /api/budgets", s.listBudgets)
+	protected.HandleFunc("GET /api/reports/summary", s.reportSummary)
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/transactions", s.createTransaction)
-	mux.HandleFunc("GET /api/transactions", s.listTransactions)
-	mux.HandleFunc("POST /api/budgets", s.createBudget)
-	mux.HandleFunc("GET /api/budgets", s.listBudgets)
-	mux.HandleFunc("GET /api/reports/summary", s.reportSummary)
+	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("POST /api/auth/register", s.register)
+	mux.HandleFunc("POST /api/auth/login", s.login)
+	mux.Handle("/api/", s.auth.middleware(protected))
 	return loggingMiddleware(jsonMiddleware(timeoutMiddleware(timeout, mux)))
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"time"
@@ -34,6 +35,7 @@ func Open(ctx context.Context) (service.Service, func(), error) {
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("connect to Redis: %w", err)
 	}
+	log.Printf("connected to Redis at %s (db=%d)", envOrDefault("REDIS_ADDR", "localhost:6379"), redisDB)
 
 	application := service.New(pg.NewBudgetRepository(db), pg.NewExpenseRepository(db), cache)
 	closeFn := func() {

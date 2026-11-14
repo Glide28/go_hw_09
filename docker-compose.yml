@@ -9,11 +9,41 @@ services:
       - "5432:5432"
     volumes:
       - cashcraft-postgres:/var/lib/postgresql/data
+      - ./ledger/migrations/00001_create_ledger_tables.up.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d cashapp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/cashapp?sslmode=disable
+      REDIS_ADDR: redis:6379
+      REDIS_DB: 0
+      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      REQUEST_TIMEOUT: 5s
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
 
 volumes:
   cashcraft-postgres:

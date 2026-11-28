@@ -2,32 +2,37 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/Glide28/go_hw_09/ledger/internal/domain"
 	redisclient "github.com/redis/go-redis/v9"
 )
 
 type Cache struct{ client *redisclient.Client }
 
-func New(ctx context.Context, address, password string, database int) (*Cache, error) {
-	client := redisclient.NewClient(&redisclient.Options{Addr: address, Password: password, DB: database})
-	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-	return &Cache{client: client}, nil
+func New(address, password string, database int) *Cache {
+	return &Cache{client: redisclient.NewClient(&redisclient.Options{
+		Addr: address, Password: password, DB: database, MaxRetries: -1,
+		DialTimeout: 400 * time.Millisecond, ReadTimeout: 400 * time.Millisecond,
+		WriteTimeout: 400 * time.Millisecond, ContextTimeoutEnabled: true,
+	})}
+}
+
+func (c *Cache) Ping(ctx context.Context) error {
+	return c.client.Ping(ctx).Err()
 }
 
 func (c *Cache) Get(ctx context.Context, key string) ([]byte, error) {
-	return c.client.Get(ctx, key).Bytes()
+	data, err := c.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redisclient.Nil) {
+		return nil, domain.ErrCacheMiss
+	}
+	return data, err
 }
 
 func (c *Cache) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	return c.client.Set(ctx, key, value, ttl).Err()
-}
-
-func (c *Cache) Delete(ctx context.Context, key string) error {
-	return c.client.Del(ctx, key).Err()
 }
 
 func (c *Cache) Close() error { return c.client.Close() }

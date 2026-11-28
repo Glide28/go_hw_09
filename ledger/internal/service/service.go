@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -22,13 +23,15 @@ type Service interface {
 }
 
 type service struct {
-	budgets  domain.BudgetRepository
-	expenses domain.ExpenseRepository
-	cache    domain.Cache
+	budgets   domain.BudgetRepository
+	expenses  domain.ExpenseRepository
+	cache     domain.Cache
+	revisions domain.CacheRevision
 }
 
 func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, cache domain.Cache) Service {
-	return &service{budgets: budgets, expenses: expenses, cache: cache}
+	revisions, _ := expenses.(domain.CacheRevision)
+	return &service{budgets: budgets, expenses: expenses, cache: cache, revisions: revisions}
 }
 
 func (s *service) SetBudget(ctx context.Context, budget domain.Budget) (domain.Budget, error) {
@@ -36,33 +39,21 @@ func (s *service) SetBudget(ctx context.Context, budget domain.Budget) (domain.B
 	if err := budget.Validate(); err != nil {
 		return domain.Budget{}, fmt.Errorf("invalid budget: %w", err)
 	}
-	created, err := s.budgets.Upsert(ctx, budget)
-	if err == nil && s.cache != nil {
-		_ = s.cache.Delete(ctx, "budgets:all")
-	}
-	return created, err
+	return s.budgets.Upsert(ctx, budget)
 }
 
 func (s *service) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	const key = "budgets:all"
-	if s.cache != nil {
-		if data, err := s.cache.Get(ctx, key); err == nil {
-			var cached []domain.Budget
-			if json.Unmarshal(data, &cached) == nil {
-				return cached, nil
-			}
-		}
+	key := s.cacheKey(ctx, "budgets:all")
+	var cached []domain.Budget
+	if s.readCache(ctx, key, &cached) {
+		return cached, nil
 	}
 
 	budgets, err := s.budgets.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if s.cache != nil {
-		if data, err := json.Marshal(budgets); err == nil {
-			_ = s.cache.Set(ctx, key, data, 20*time.Second)
-		}
-	}
+	s.writeCache(ctx, key, budgets, 20*time.Second)
 	return budgets, nil
 }
 
@@ -92,14 +83,10 @@ func (s *service) ListTransactions(ctx context.Context) ([]domain.Transaction, e
 }
 
 func (s *service) GetReportSummary(ctx context.Context, from, to time.Time) ([]domain.ReportItem, error) {
-	key := fmt.Sprintf("report:summary:%s:%s", from.Format("2006-01-02"), to.Format("2006-01-02"))
-	if s.cache != nil {
-		if data, err := s.cache.Get(ctx, key); err == nil {
-			var cached []domain.ReportItem
-			if json.Unmarshal(data, &cached) == nil {
-				return cached, nil
-			}
-		}
+	key := s.cacheKey(ctx, fmt.Sprintf("report:summary:%s:%s", from.Format("2006-01-02"), to.Format("2006-01-02")))
+	var cached []domain.ReportItem
+	if s.readCache(ctx, key, &cached) {
+		return cached, nil
 	}
 	categories, err := s.expenses.Categories(ctx, from, to)
 	if err != nil {
@@ -155,12 +142,54 @@ func (s *service) GetReportSummary(ctx context.Context, from, to time.Time) ([]d
 	}
 
 completed:
-	if s.cache != nil {
-		if data, err := json.Marshal(result); err == nil {
-			_ = s.cache.Set(ctx, key, data, 30*time.Second)
-		}
-	}
+	s.writeCache(ctx, key, result, 30*time.Second)
 	return result, nil
+}
+
+func (s *service) cacheKey(ctx context.Context, resource string) string {
+	owner := domain.Owner(ctx)
+	if s.cache == nil || s.revisions == nil || owner == "" {
+		return ""
+	}
+	revision, err := s.revisions.Revision(ctx)
+	if err != nil {
+		log.Printf("cashcraft cache: revision lookup failed: %v", err)
+		return ""
+	}
+	return fmt.Sprintf("cashcraft:v2:%s:%d:%s", owner, revision, resource)
+}
+
+func (s *service) readCache(ctx context.Context, key string, target any) bool {
+	if key == "" {
+		return false
+	}
+	data, err := s.cache.Get(ctx, key)
+	if errors.Is(err, domain.ErrCacheMiss) {
+		return false
+	}
+	if err != nil {
+		log.Printf("cashcraft cache: Redis GET failed: %v", err)
+		return false
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		log.Printf("cashcraft cache: invalid JSON: %v", err)
+		return false
+	}
+	return true
+}
+
+func (s *service) writeCache(ctx context.Context, key string, value any, ttl time.Duration) {
+	if key == "" || ctx.Err() != nil {
+		return
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		log.Printf("cashcraft cache: JSON encoding failed: %v", err)
+		return
+	}
+	if err := s.cache.Set(ctx, key, data, ttl); err != nil {
+		log.Printf("cashcraft cache: Redis SET failed: %v", err)
+	}
 }
 
 func reportHeartbeat(ctx context.Context, interval time.Duration) {

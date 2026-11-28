@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -13,10 +12,14 @@ import (
 type budgetRepository struct {
 	budget    *domain.Budget
 	listCalls int
+	revisions *expenseRepository
 }
 
 func (r *budgetRepository) Upsert(_ context.Context, budget domain.Budget) (domain.Budget, error) {
 	r.budget = &budget
+	if r.revisions != nil {
+		r.revisions.revision++
+	}
 	return budget, nil
 }
 func (r *budgetRepository) GetByCategory(_ context.Context, category string) (domain.Budget, bool, error) {
@@ -34,29 +37,31 @@ func (r *budgetRepository) List(context.Context) ([]domain.Budget, error) {
 }
 
 type memoryCache struct {
-	values  map[string][]byte
-	deleted []string
+	values map[string][]byte
+	ttl    time.Duration
+	err    error
 }
 
 func (c *memoryCache) Get(_ context.Context, key string) ([]byte, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
 	value, ok := c.values[key]
 	if !ok {
-		return nil, errors.New("cache miss")
+		return nil, domain.ErrCacheMiss
 	}
 	return value, nil
 }
 
-func (c *memoryCache) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+func (c *memoryCache) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
+	if c.err != nil {
+		return c.err
+	}
 	if c.values == nil {
 		c.values = make(map[string][]byte)
 	}
 	c.values[key] = value
-	return nil
-}
-
-func (c *memoryCache) Delete(_ context.Context, key string) error {
-	delete(c.values, key)
-	c.deleted = append(c.deleted, key)
+	c.ttl = ttl
 	return nil
 }
 
@@ -65,11 +70,17 @@ type expenseRepository struct {
 	items          []domain.Transaction
 	categoryTotals map[string]float64
 	delay          time.Duration
+	revision       int64
+	reportCalls    int
 }
+
+func (r *expenseRepository) Revision(context.Context) (int64, error) { return r.revision, nil }
 
 func (r *expenseRepository) Add(_ context.Context, transaction domain.Transaction) (domain.Transaction, error) {
 	transaction.ID = len(r.items) + 1
 	r.items = append(r.items, transaction)
+	r.spent += transaction.Amount
+	r.revision++
 	return transaction, nil
 }
 func (r *expenseRepository) List(context.Context) ([]domain.Transaction, error) { return r.items, nil }
@@ -77,6 +88,7 @@ func (r *expenseRepository) SumByCategory(context.Context, string) (float64, err
 	return r.spent, nil
 }
 func (r *expenseRepository) Categories(context.Context, time.Time, time.Time) ([]string, error) {
+	r.reportCalls++
 	if len(r.categoryTotals) == 0 {
 		return []string{"еда"}, nil
 	}
@@ -131,7 +143,8 @@ func TestListBudgetsUsesRedisCache(t *testing.T) {
 	cache := &memoryCache{values: make(map[string][]byte)}
 	application := New(repository, &expenseRepository{}, cache)
 
-	first, err := application.ListBudgets(context.Background())
+	ctx := domain.WithOwner(context.Background(), "alice")
+	first, err := application.ListBudgets(ctx)
 	if err != nil || len(first) != 1 {
 		t.Fatalf("first ListBudgets() = %+v, %v", first, err)
 	}
@@ -140,27 +153,73 @@ func TestListBudgetsUsesRedisCache(t *testing.T) {
 	}
 
 	repository.budget = &domain.Budget{Category: "транспорт", Limit: 7000}
-	second, err := application.ListBudgets(context.Background())
+	second, err := application.ListBudgets(ctx)
 	if err != nil || len(second) != 1 || second[0].Category != "еда" {
 		t.Fatalf("cached ListBudgets() = %+v, %v", second, err)
 	}
 	if repository.listCalls != 1 {
 		t.Fatalf("repository calls after cache hit = %d, want 1", repository.listCalls)
 	}
+	if cache.ttl != 20*time.Second {
+		t.Fatalf("cached budget TTL = %s", cache.ttl)
+	}
+	other, err := application.ListBudgets(domain.WithOwner(context.Background(), "bob"))
+	if err != nil || len(other) != 1 || other[0].Category != "транспорт" || repository.listCalls != 2 {
+		t.Fatalf("cache leaked across users: %+v, %v", other, err)
+	}
 }
 
 func TestSetBudgetInvalidatesCachedList(t *testing.T) {
-	cached, _ := json.Marshal([]domain.Budget{{Category: "еда", Limit: 5000}})
-	cache := &memoryCache{values: map[string][]byte{"budgets:all": cached}}
-	application := New(&budgetRepository{}, &expenseRepository{}, cache)
-
-	_, err := application.SetBudget(context.Background(), domain.Budget{Category: "еда", Limit: 6000})
+	expenses := &expenseRepository{}
+	budgets := &budgetRepository{budget: &domain.Budget{Category: "еда", Limit: 5000}, revisions: expenses}
+	application := New(budgets, expenses, &memoryCache{})
+	ctx := domain.WithOwner(context.Background(), "alice")
+	if _, err := application.ListBudgets(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err := application.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 6000})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cache.deleted) != 1 || cache.deleted[0] != "budgets:all" {
-		t.Fatalf("deleted keys = %v", cache.deleted)
+	items, err := application.ListBudgets(ctx)
+	if err != nil || len(items) != 1 || items[0].Limit != 6000 || budgets.listCalls != 2 {
+		t.Fatalf("budget list after update = %+v, %v", items, err)
 	}
+}
+
+func TestReportCacheRefreshesAfterWriteEvenWhenRedisIsUnavailable(t *testing.T) {
+	cache := &memoryCache{}
+	expenses := &expenseRepository{spent: 130}
+	application := New(&budgetRepository{}, expenses, cache)
+	ctx := domain.WithOwner(context.Background(), "alice")
+	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	to := from.AddDate(0, 0, 29)
+	read := func(want float64, calls int) {
+		t.Helper()
+		items, err := application.GetReportSummary(ctx, from, to)
+		if err != nil || len(items) != 1 || items[0].Total != want || expenses.reportCalls != calls {
+			t.Fatalf("summary = %+v, %v; repository calls = %d; want total=%v calls=%d",
+				items, err, expenses.reportCalls, want, calls)
+		}
+	}
+	read(130, 1)
+	read(130, 1)
+	if cache.ttl != 30*time.Second {
+		t.Fatalf("report TTL: %s", cache.ttl)
+	}
+	cache.err = errors.New("Redis unavailable")
+	tx := domain.Transaction{Category: "еда", Amount: 20, Date: from}
+	if _, err := application.AddTransaction(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	read(150, 2)
+	cache.err = nil
+	read(150, 3)
+	read(150, 3)
+	for key := range cache.values {
+		cache.values[key] = []byte("broken JSON")
+	}
+	read(150, 4)
 }
 
 func TestValidation(t *testing.T) {

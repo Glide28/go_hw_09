@@ -29,13 +29,18 @@ func Open(ctx context.Context) (service.Service, func(), error) {
 		return nil, nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
 
-	redisDB, _ := strconv.Atoi(envOrDefault("REDIS_DB", "0"))
-	cache, err := redisrepo.New(ctx, envOrDefault("REDIS_ADDR", "localhost:6379"), os.Getenv("REDIS_PASSWORD"), redisDB)
-	if err != nil {
+	redisDB, err := strconv.Atoi(envOrDefault("REDIS_DB", "0"))
+	if err != nil || redisDB < 0 {
 		_ = db.Close()
-		return nil, nil, fmt.Errorf("connect to Redis: %w", err)
+		return nil, nil, fmt.Errorf("REDIS_DB must be a nonnegative integer")
 	}
-	log.Printf("connected to Redis at %s (db=%d)", envOrDefault("REDIS_ADDR", "localhost:6379"), redisDB)
+	redisAddress := envOrDefault("REDIS_ADDR", "localhost:6379")
+	cache := redisrepo.New(redisAddress, os.Getenv("REDIS_PASSWORD"), redisDB)
+	if err := cache.Ping(ctx); err != nil {
+		log.Printf("cashcraft cache: Redis unavailable at startup, using PostgreSQL: %v", err)
+	} else {
+		log.Printf("connected to Redis at %s (db=%d)", redisAddress, redisDB)
+	}
 
 	application := service.New(pg.NewBudgetRepository(db), pg.NewExpenseRepository(db), cache)
 	closeFn := func() {

@@ -47,7 +47,10 @@ docker-compose.yml          локальное окружение
 Copy-Item .env.example .env
 ```
 
-2. Замените `JWT_SECRET` в `.env` на длинную случайную строку.
+2. Задайте разные случайные значения длиной не меньше 24 символов для
+   `JWT_SECRET` и `LEDGER_SHARED_SECRET`. Значения Compose по умолчанию
+   предназначены для локальной разработки. gRPC Ledger доступен только в
+   сети Compose. Для развёртывания между хостами используйте TLS.
 
 3. Запустите проект:
 
@@ -62,8 +65,22 @@ docker compose logs -f gateway
 curl.exe http://localhost:8080/ping
 ```
 
-При первом запуске PostgreSQL выполняет миграцию из
-`ledger/migrations/00001_create_ledger_tables.up.sql`.
+При первом запуске PostgreSQL применяет обе миграции из `ledger/migrations`.
+Если том c предыдущей версией уже существует, примените обновление один раз
+перед запуском новых Gateway и Ledger:
+
+```powershell
+docker compose up -d --wait postgres
+Get-Content -Raw ledger/migrations/00002_partition_accounts.up.sql |
+  docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d cashapp
+docker compose up --build -d
+```
+
+Старые строки сохраняются без владельца и остаются скрытыми от новых
+аккаунтов. Перед переносом старых строк оператору нужно установить их
+владельца. Учётные записи из предыдущего Gateway хранились в памяти.
+Для новой схемы зарегистрируйтесь и войдите повторно, чтобы получить JWT
+с новым идентификатором аккаунта.
 
 ## Регистрация и авторизация
 
@@ -110,9 +127,21 @@ curl.exe "http://localhost:8080/api/reports/summary?from=2026-11-01&to=2026-11-3
   -H "Authorization: Bearer $token"
 ```
 
-Повторный запрос в течение 30 секунд возвращается из Redis. Ключ имеет вид
-`report:summary:YYYY-MM-DD:YYYY-MM-DD`. Список бюджетов хранится под ключом
-`budgets:all` и удаляется после изменения бюджета.
+### Что исправлено после проверки по НБД
+
+- **Актуальность отчётов.** Запись транзакции или бюджета и увеличение
+  версии аккаунта происходят атомарно в PostgreSQL. Следующее чтение
+  строит ключ с новой версией, поэтому старое значение не используется,
+  даже если Redis был недоступен во время записи. Старые записи удаляются
+  по TTL.
+- **Разделение аккаунтов.** Gateway хранит bcrypt-хэши паролей в PostgreSQL,
+  проверяет JWT и передаёт ID аккаунта Ledger по защищённому общим секретом
+  внутреннему gRPC-каналу. Ledger фильтрует SQL по владельцу, включая
+  лимиты бюджета, CSV и агрегации. ID аккаунта входит в ключ Redis.
+- **Поведение при сбое Redis.** Промах кэша — штатный. Сбои чтения, записи и
+  декодирования логируются в Ledger, приложение читает PostgreSQL.
+- **TTL.** Ключи имеют формат `cashcraft:v2:<owner>:<revision>:report:summary:<from>:<to>`
+  (30 секунд) и `cashcraft:v2:<owner>:<revision>:budgets:all` (20 секунд).
 
 ## CSV
 
@@ -131,6 +160,17 @@ curl.exe -X POST http://localhost:8080/api/transactions/import.csv `
   -H "Content-Type: text/csv" `
   --data-binary '@transactions.csv'
 ```
+
+## Проверка
+
+```powershell
+go test ./gateway/... ./ledger/...
+docker compose config --quiet
+.\scripts\test-cache.ps1
+```
+
+Тесты Ledger проверяют попадание в кэш, TTL, разделение ключей, обновление
+отчёта и бюджета, возврат к PostgreSQL после сбоя Redis и повреждённого JSON.
 
 ## Google Таблицы
 

@@ -8,6 +8,8 @@ import (
 )
 
 var ErrBudgetExceeded = errors.New("budget exceeded")
+var ErrMissingOwner = errors.New("authenticated owner is required")
+var ErrCacheMiss = errors.New("cache miss")
 
 type Transaction struct {
 	ID          int       `json:"id"`
@@ -67,5 +69,8 @@ type ExpenseRepository interface {
 type Cache interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
-	Delete(ctx context.Context, key string) error
+}
+
+type CacheRevision interface {
+	Revision(ctx context.Context) (int64, error)
 }

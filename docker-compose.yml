@@ -6,12 +6,13 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: cashapp
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - cashcraft-postgres:/var/lib/postgresql/data
       - ./ledger/migrations/00001_create_ledger_tables.up.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./ledger/migrations/00002_partition_accounts.up.sql:/docker-entrypoint-initdb.d/002-accounts.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d cashapp"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d cashapp"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -19,7 +20,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -33,13 +34,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     environment:
       DATABASE_URL: postgres://postgres:postgres@postgres:5432/cashapp?sslmode=disable
       REDIS_ADDR: redis:6379
       REDIS_DB: 0
       LEDGER_LISTEN_ADDR: :9090
+      LEDGER_SHARED_SECRET: ${LEDGER_SHARED_SECRET:-cashcraft-local-ledger-dev-only}
     command: ["/app/ledger"]
     restart: unless-stopped
 
@@ -48,15 +48,19 @@ services:
       context: .
       dockerfile: Dockerfile
     depends_on:
+      postgres:
+        condition: service_healthy
       ledger:
         condition: service_started
     environment:
       LEDGER_GRPC_ADDR: ledger:9090
-      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/cashapp?sslmode=disable
+      JWT_SECRET: ${JWT_SECRET:-cashcraft-local-jwt-dev-only}
+      LEDGER_SHARED_SECRET: ${LEDGER_SHARED_SECRET:-cashcraft-local-ledger-dev-only}
       REQUEST_TIMEOUT: 5s
     command: ["/app/gateway"]
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
     restart: unless-stopped
 
 volumes:

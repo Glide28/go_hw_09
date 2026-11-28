@@ -1,7 +1,10 @@
 .git
+.env
+.env.*
 .idea
 .vscode
 *.exe
 *.test
 cover.out
 cover.html
+scripts/test-cache.ps1

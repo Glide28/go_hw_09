@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -38,11 +40,14 @@ type reportList struct {
 	Items []ledger.ReportItem `json:"items"`
 }
 
-type Server struct{ service ledger.Service }
+type Server struct {
+	service ledger.Service
+	secret  string
+}
 type serverInterface interface{}
 
-func Register(server *grpc.Server, service ledger.Service) {
-	server.RegisterService(&serviceDescription, &Server{service: service})
+func Register(server *grpc.Server, service ledger.Service, secret string) {
+	server.RegisterService(&serviceDescription, &Server{service: service, secret: secret})
 }
 func (s *Server) setBudget(ctx context.Context, request *ledger.Budget) (*ledger.Budget, error) {
 	value, err := s.service.SetBudget(ctx, *request)
@@ -83,8 +88,24 @@ func mapServerError(err error) error {
 
 type Client struct{ connection *grpc.ClientConn }
 
-func Dial(address string) (*Client, error) {
-	connection, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.ForceCodec(jsonCodec{})))
+func Dial(address, secret string) (*Client, error) {
+	if len(secret) < 24 {
+		return nil, errors.New("LEDGER_SHARED_SECRET must contain at least 24 characters")
+	}
+	connection, err := grpc.NewClient("passthrough:///"+address,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithNoProxy(),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(jsonCodec{})),
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any,
+			cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			owner := ledger.Owner(ctx)
+			if owner == "" {
+				return status.Error(codes.Unauthenticated, ledger.ErrMissingOwner.Error())
+			}
+			out := metadata.Pairs("cashcraft-owner", owner, "cashcraft-gateway-secret", secret)
+			return invoke(metadata.NewOutgoingContext(ctx, out), method, req, reply, cc, opts...)
+		}),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +142,8 @@ func mapClientError(err error) error {
 		return nil
 	}
 	switch status.Code(err) {
+	case codes.Unauthenticated:
+		return ledger.ErrMissingOwner
 	case codes.FailedPrecondition:
 		return ledger.ErrBudgetExceeded
 	case codes.Canceled:
@@ -134,12 +157,20 @@ func mapClientError(err error) error {
 
 func unaryHandler[Request any, Response any](method string, call func(*Server, context.Context, *Request) (*Response, error)) grpc.MethodDesc {
 	return grpc.MethodDesc{MethodName: method, Handler: func(server any, ctx context.Context, decode func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+		s := server.(*Server)
+		secrets := metadata.ValueFromIncomingContext(ctx, "cashcraft-gateway-secret")
+		owners := metadata.ValueFromIncomingContext(ctx, "cashcraft-owner")
+		if len(s.secret) < 24 || len(secrets) != 1 || len(owners) != 1 || owners[0] == "" ||
+			!hmac.Equal([]byte(secrets[0]), []byte(s.secret)) {
+			return nil, status.Error(codes.Unauthenticated, "invalid gateway identity")
+		}
+		ctx = ledger.WithOwner(ctx, owners[0])
 		request := new(Request)
 		if err := decode(request); err != nil {
 			return nil, err
 		}
 		invoke := func(ctx context.Context, request any) (any, error) {
-			return call(server.(*Server), ctx, request.(*Request))
+			return call(s, ctx, request.(*Request))
 		}
 		if interceptor == nil {
 			return invoke(ctx, request)

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -17,18 +18,18 @@ type Server struct {
 	auth   *authService
 }
 
-func NewHandler(service ledger.Service) http.Handler {
+func NewHandler(service ledger.Service, db *sql.DB, secret string) http.Handler {
 	timeout := 2 * time.Second
 	if configured := os.Getenv("REQUEST_TIMEOUT"); configured != "" {
 		if parsed, err := time.ParseDuration(configured); err == nil && parsed > 0 {
 			timeout = parsed
 		}
 	}
-	return NewHandlerWithTimeout(service, timeout)
+	return newHandler(service, timeout, &authService{db: db, secret: []byte(secret)})
 }
 
-func NewHandlerWithTimeout(service ledger.Service, timeout time.Duration) http.Handler {
-	s := &Server{ledger: service, auth: newAuthService(os.Getenv("JWT_SECRET"))}
+func newHandler(service ledger.Service, timeout time.Duration, auth *authService) http.Handler {
+	s := &Server{ledger: service, auth: auth}
 	protected := http.NewServeMux()
 	protected.HandleFunc("POST /api/transactions", s.createTransaction)
 	protected.HandleFunc("GET /api/transactions", s.listTransactions)
@@ -44,7 +45,11 @@ func NewHandlerWithTimeout(service ledger.Service, timeout time.Duration) http.H
 	})
 	mux.HandleFunc("POST /api/auth/register", s.register)
 	mux.HandleFunc("POST /api/auth/login", s.login)
-	mux.Handle("/api/", s.auth.middleware(protected))
+	var protectedHandler http.Handler = protected
+	if auth != nil {
+		protectedHandler = auth.middleware(protected)
+	}
+	mux.Handle("/api/", protectedHandler)
 	return loggingMiddleware(jsonMiddleware(timeoutMiddleware(timeout, mux)))
 }
 

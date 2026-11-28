@@ -25,7 +25,7 @@ func (fakeService) GetReportSummary(context.Context, time.Time, time.Time) ([]le
 
 func TestRegisterService(t *testing.T) {
 	server := grpc.NewServer()
-	Register(server, fakeService{})
+	Register(server, fakeService{}, "a-test-secret-of-at-least-24-characters")
 	if len(server.GetServiceInfo()) != 1 {
 		t.Fatalf("registered services = %d, want 1", len(server.GetServiceInfo()))
 	}

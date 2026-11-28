@@ -52,7 +52,7 @@ func perform(handler http.Handler, method, path, body string) *httptest.Response
 }
 
 func TestBudgetEndpoints(t *testing.T) {
-	handler := NewHandler(&fakeService{})
+	handler := newHandler(&fakeService{}, time.Second, nil)
 	created := perform(handler, http.MethodPost, "/api/budgets", `{"category":"еда","limit":5000}`)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("POST status = %d, body = %s", created.Code, created.Body.String())
@@ -64,7 +64,7 @@ func TestBudgetEndpoints(t *testing.T) {
 }
 
 func TestInvalidInput(t *testing.T) {
-	handler := NewHandler(&fakeService{})
+	handler := newHandler(&fakeService{}, time.Second, nil)
 	response := perform(handler, http.MethodPost, "/api/transactions", `{"amount":0,"category":"еда","date":"2026-10-20"}`)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d", response.Code)
@@ -76,7 +76,7 @@ func TestInvalidInput(t *testing.T) {
 }
 
 func TestReportTimeout(t *testing.T) {
-	handler := NewHandlerWithTimeout(&fakeService{reportDelay: 100 * time.Millisecond}, 5*time.Millisecond)
+	handler := newHandler(&fakeService{reportDelay: 100 * time.Millisecond}, 5*time.Millisecond, nil)
 	response := perform(handler, http.MethodGet, "/api/reports/summary?from=2026-11-01&to=2026-11-30", "")
 	if response.Code != http.StatusGatewayTimeout {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
